@@ -221,12 +221,12 @@ def send_sms(body):
 def ring_anthony(session_id):
     sid = os.environ["TWILIO_ACCOUNT_SID"]
     base = os.environ["PUBLIC_URL"].rstrip("/")
+    # MachineDetection omitted: Twilio misread a live answer as a machine.
     _, call = _twilio_post(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Calls.json", {
         "To": os.environ["ANTHONY_CELL_PHONE"],
         "From": os.environ.get("TWILIO_FROM_NUMBER", "+18328003644"),
         "Url": f"{base}/voice/start?s={session_id}",
         "StatusCallback": f"{base}/voice/status?s={session_id}",
-        "MachineDetection": "Enable",
         "Timeout": "25",
     })
     return call["sid"]
@@ -512,8 +512,6 @@ class Handler(BaseHTTPRequestHandler):
         s_id = q.get("s", "")
         i = int(q.get("i", "0"))
         if path == "/voice/start":
-            if params.get("AnsweredBy", "").startswith(("machine", "fax")):
-                return self._send(200, twiml("<Hangup/>"), "text/xml")
             with LOCK:
                 n = len(SESSIONS.get(s_id, {}).get("queue", []))
             intro = say(f"Golden Spiral callbacks. You have {n} waiting." if n != 1
