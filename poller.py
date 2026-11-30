@@ -4,8 +4,8 @@ GSR Retell webhook receiver + Callingly-style callback bridge.
 
 1. Retell POSTs call events to /. We re-fetch the call from the Retell API
    (so a forged webhook can't inject anything), filter spam, SMS Anthony.
-2. Real leads go in a callback queue. Twilio rings Anthony's cell, reads each
-   waiting lead, and he presses:
+2. Real leads, plus website showing requests, go in one callback queue. Twilio
+   rings Anthony's cell, reads each waiting lead, and he presses:
      1 = call them now (dials the lead from the line they called)
      2 = already handled
      3 = block as spam
@@ -18,6 +18,7 @@ ENV required:
   ANTHONY_CELL_PHONE, PUBLIC_URL (https://gsr-retell-notify.onrender.com),
   ADMIN_TOKEN, STATE_DIR (persistent disk mount, e.g. /data)
   PORT (Render auto-sets)
+  FUB_API_KEY (optional; off unless set — polls Follow Up Boss every 3 minutes)
 """
 import base64
 import hashlib
@@ -31,7 +32,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -42,6 +43,11 @@ RING_HOURS = (8, 21)  # local time, protects 10PM bedtime
 RETRY_SECS = 90 * 60
 MAX_AGE_SECS = 72 * 3600
 SESSION_MAX_SECS = 30 * 60
+FUB_POLL_SECS = 180
+FUB_FIRST_WINDOW = 30 * 60
+FUB_PAGE_LIMIT = 100
+FUB_MAX_PAGES = 5
+FUB_TYPES = {"schedule showing request", "property inquiry"}
 
 VENDOR_KEYWORDS = [
     "merchant service", "advertising opportunity", "marketing team",
@@ -101,6 +107,8 @@ def load_state():
 
 def save_state(state):
     state["seen_calls"] = state["seen_calls"][-1000:]
+    if "seen_fub_events" in state:
+        state["seen_fub_events"] = state["seen_fub_events"][-1000:]
     state["closed"] = state["closed"][-500:]
     tmp = STATE_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1))
@@ -307,6 +315,257 @@ def enqueue(number, line, whisper, call_id):
         save_state(state)
 
 
+# ---------- website showing requests ----------
+
+def showing_line():
+    return os.environ.get("TWILIO_FROM_NUMBER", "+18328003644")
+
+
+def e164_us(raw):
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if len(digits) == 11 and digits.startswith("1"):
+        return "+" + digits
+    if len(digits) == 10:
+        return "+1" + digits
+    return ""
+
+
+def spoken_price(price, for_rent=False):
+    if price is None:
+        return ""
+    raw = str(price).strip()
+    if not raw:
+        return ""
+    monthly = bool(for_rent) or bool(re.search(r"/\s*mo\b|per month|a month|/month", raw, re.I))
+    nums = re.sub(r"[^\d.]", "", raw)
+    try:
+        amount = float(nums) if nums else None
+    except ValueError:
+        amount = None
+    if amount is None:
+        return raw
+    if amount <= 0:
+        return ""
+    whole = abs(amount - round(amount)) < 0.001
+    shown = f"${amount:,.0f}" if whole else f"${amount:,.2f}"
+    return f"{shown} a month" if monthly else shown
+
+
+_PREFER = re.compile(
+    r"prefer(?:s|red)?(?:\s+\w+){0,4}\s+(phone|text|email|sms|call)\b", re.I)
+
+
+def contact_preference(*parts):
+    match = _PREFER.search(" ".join(str(p) for p in parts if p))
+    if not match:
+        return ""
+    word = match.group(1).lower()
+    return {"call": "phone", "sms": "text"}.get(word, word)
+
+
+def showing_whisper(first, street, city, price=None, prefers="", for_rent=False):
+    who = (first or "").strip() or "someone"
+    where = ", ".join(part.strip() for part in (street or "", city or "") if str(part or "").strip())
+    text = f"Website showing request from {who} for {where or 'a listing'}"
+    spoken = spoken_price(price, for_rent)
+    if spoken:
+        text += f", {spoken}"
+    text += "."
+    if prefers:
+        text += f" Prefers {prefers}."
+    return text
+
+
+def _truthy(value):
+    return str(value).strip().lower() in {"1", "true", "yes"}
+
+
+def pick_phone(person):
+    phones = (person or {}).get("phones") or []
+    if isinstance(phones, dict):
+        phones = [phones]
+    ranked = []
+    for index, phone in enumerate(phones):
+        if isinstance(phone, str):
+            ranked.append((1, index, phone))
+        elif isinstance(phone, dict):
+            primary = phone.get("isPrimary") in (1, True, "1")
+            for raw in (phone.get("normalized"), phone.get("value")):
+                if raw:
+                    ranked.append((0 if primary else 1, index, raw))
+    for _, _, raw in sorted(ranked, key=lambda item: (item[0], item[1])):
+        number = e164_us(raw)
+        if dialable(number):
+            return number
+    return ""
+
+
+def intake_showing(body):
+    """Queue one website showing. Returns a status dict; does not dial by itself."""
+    number = e164_us(body.get("phone"))
+    if not dialable(number):
+        print(f"showing_skip not_dialable {body.get('phone')}", flush=True)
+        return {"status": "not_dialable"}
+    with LOCK:
+        state = load_state()
+        if digits10(number) in blocklist(state):
+            print(f"showing_skip blocked {number}", flush=True)
+            return {"status": "blocked"}
+    name = (body.get("name") or "").strip()
+    first = name.split()[0] if name else ""
+    price = body.get("price")
+    whisper = showing_whisper(
+        first, body.get("address") or "", body.get("city") or "", price,
+        contact_preference(body.get("message")))
+    enqueue(number, showing_line(), whisper, f"showing:{int(time.time() * 1000)}")
+    print(f"showing_queued webhook {number} source={body.get('source') or ''}", flush=True)
+    return {"status": "queued", "number": number, "whisper": whisper}
+
+
+def iso_utc(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_fub_time(value):
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def fub_get(path, query=None):
+    key = os.environ["FUB_API_KEY"]
+    token = base64.b64encode(f"{key}:".encode()).decode()
+    url = "https://api.followupboss.com/v1/" + path.lstrip("/")
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Basic {token}",
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read())
+
+
+def list_fub_events(not_before):
+    collected = []
+    offset = 0
+    for _ in range(FUB_MAX_PAGES):
+        page = fub_get("events", {
+            "sort": "-created",
+            "limit": FUB_PAGE_LIMIT,
+            "offset": offset,
+            "createdAfter": iso_utc(not_before),
+        })
+        batch = page.get("events") or []
+        if not isinstance(batch, list) or not batch:
+            break
+        collected.extend(batch)
+        older = False
+        for event in batch:
+            ts = parse_fub_time(event.get("created"))
+            if ts is not None and ts < not_before:
+                older = True
+                break
+        if older or len(batch) < FUB_PAGE_LIMIT:
+            break
+        offset += FUB_PAGE_LIMIT
+    return collected
+
+
+def _mark_fub(eid):
+    with LOCK:
+        state = load_state()
+        seen = state.setdefault("seen_fub_events", [])
+        if eid not in seen:
+            seen.append(eid)
+        save_state(state)
+
+
+def ingest_fub_event(event, not_before):
+    eid = str(event.get("id")) if event.get("id") is not None else ""
+    if not eid:
+        return "no_id"
+    with LOCK:
+        state = load_state()
+        if eid in (state.get("seen_fub_events") or []):
+            return "dupe"
+    if (event.get("type") or "").strip().lower() not in FUB_TYPES:
+        return "ignore"
+    created = parse_fub_time(event.get("created"))
+    if created is not None and created < not_before:
+        return "too_old"
+    person_id = event.get("personId")
+    if not person_id:
+        _mark_fub(eid)
+        print(f"showing_skip fub={eid} no_person", flush=True)
+        return "no_person"
+    person = fub_get(f"people/{person_id}")
+    phone = pick_phone(person)
+    if not phone:
+        _mark_fub(eid)
+        print(f"showing_skip fub={eid} person={person_id} no_dialable_phone", flush=True)
+        return "no_phone"
+    with LOCK:
+        state = load_state()
+        if eid in (state.get("seen_fub_events") or []):
+            return "dupe"
+        if digits10(phone) in blocklist(state):
+            seen = state.setdefault("seen_fub_events", [])
+            if eid not in seen:
+                seen.append(eid)
+            save_state(state)
+            print(f"showing_skip fub={eid} blocked {phone}", flush=True)
+            return "blocked"
+    prop = event.get("property") or {}
+    if isinstance(prop, list):
+        prop = prop[0] if prop else {}
+    if not isinstance(prop, dict):
+        prop = {}
+    first = (person.get("firstName") or "").strip()
+    if not first:
+        first = ((person.get("name") or "").strip().split() or [""])[0]
+    price = prop.get("price")
+    if price in (None, ""):
+        price = event.get("price")
+    whisper = showing_whisper(
+        first, prop.get("street") or "", prop.get("city") or "", price,
+        contact_preference(event.get("message"), event.get("description")),
+        for_rent=_truthy(prop.get("forRent")))
+    enqueue(phone, showing_line(), whisper, f"fub:{eid}")
+    _mark_fub(eid)
+    print(f"showing_queued fub={eid} {phone}", flush=True)
+    return "queued"
+
+
+def poll_fub(now=None):
+    """Pull new showing events. No-op unless FUB_API_KEY is set. First call
+    only accepts events from the last 30 minutes."""
+    if not os.environ.get("FUB_API_KEY"):
+        return {"skipped": "unconfigured"}
+    now = time.time() if now is None else now
+    state = load_state()
+    first = "fub_not_before" not in state
+    not_before = (now - FUB_FIRST_WINDOW) if first else state["fub_not_before"]
+    events = list_fub_events(not_before)
+    if first:
+        with LOCK:
+            state = load_state()
+            if "fub_not_before" not in state:
+                state["fub_not_before"] = not_before
+                save_state(state)
+    results = []
+    for event in events:
+        try:
+            results.append(ingest_fub_event(event, not_before))
+        except Exception as e:
+            print(f"fub_event_err id={event.get('id')} {e}", file=sys.stderr, flush=True)
+            results.append("error")
+    return {"first": first, "results": results}
+
+
 # ---------- scheduler ----------
 
 def tick(now=None):
@@ -351,11 +610,18 @@ def tick(now=None):
 
 
 def scheduler_loop():
+    next_fub = 0.0
     while True:
         try:
             tick()
         except Exception as e:
             print(f"tick_err {e}", file=sys.stderr, flush=True)
+        if os.environ.get("FUB_API_KEY") and time.time() >= next_fub:
+            try:
+                poll_fub()
+            except Exception as e:
+                print(f"fub_err {e}", file=sys.stderr, flush=True)
+            next_fub = time.time() + FUB_POLL_SECS
         time.sleep(30)
 
 
@@ -505,6 +771,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "not a dialable US number"})
             enqueue(body["number"], body.get("line"), body.get("whisper", "This is a test callback."), "test")
             return self._send(200, {"queued": body["number"], "session": tick()})
+
+        if parsed.path == "/intake/showing":
+            if not self._admin_ok():
+                return self._send(403, {"error": "forbidden"})
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                return self._send(400, {"error": "invalid json"})
+            if not isinstance(body, dict):
+                return self._send(400, {"error": "invalid json"})
+            result = intake_showing(body)
+            if result["status"] == "not_dialable":
+                return self._send(400, {"error": "not a dialable US number"})
+            if result["status"] == "blocked":
+                return self._send(200, {"skipped": "blocked"})
+            return self._send(200, {"queued": result["number"], "whisper": result["whisper"]})
 
         return self._retell(raw)
 
