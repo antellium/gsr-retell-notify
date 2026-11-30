@@ -349,3 +349,84 @@ class ShowingTests(unittest.TestCase):
         bad = self._post(None, raw=b"not-json")
         self.assertEqual(bad["code"], 400)
         self.assertEqual(poller.load_state()["leads"], {})
+
+    def test_registration_signups_use_their_own_whisper(self):
+        poller.SEED_BLOCKLIST.write_text("8325550199\n")
+        fresh = iso(self.now - 60)
+        people = {
+            "people/1": {"firstName": "Lena", "lastName": "Cole", "phones": [{"value": "7135550111", "isPrimary": 1}]},
+            "people/2": {"name": "Nate Nguyen", "phones": [{"normalized": "+12815550112"}]},
+            "people/3": {"firstName": "Old", "phones": [{"value": "7135550113"}]},
+            "people/4": {"firstName": "Pat", "phones": [{"value": "555"}]},
+            "people/5": {"firstName": "Bo", "phones": [{"value": "+18325550199"}]},
+        }
+        calls = []
+
+        def fake_get(path, query=None):
+            calls.append(path)
+            if path == "events":
+                return {"events": [
+                    {
+                        "id": 31,
+                        "created": fresh,
+                        "type": "Registration",
+                        "personId": 1,
+                        "message": "Prefers phone",
+                        "property": {
+                            "street": "17644 Cedar Crest Dr",
+                            "city": "Conroe",
+                            "price": "1350",
+                            "forRent": "1",
+                        },
+                    },
+                    {
+                        "id": 32,
+                        "created": fresh,
+                        "type": "Registration",
+                        "personId": 2,
+                    },
+                    {
+                        "id": 33,
+                        "created": iso(self.now - 31 * 60),
+                        "type": "Registration",
+                        "personId": 3,
+                        "property": {"street": "1 Old St", "city": "Conroe"},
+                    },
+                    {
+                        "id": 34,
+                        "created": fresh,
+                        "type": "Registration",
+                        "personId": 4,
+                    },
+                    {
+                        "id": 35,
+                        "created": fresh,
+                        "type": "Registration",
+                        "personId": 5,
+                    },
+                ]}
+            return people[path]
+
+        with mock.patch("poller.fub_get", fake_get):
+            first = poller.poll_fub(now=self.now)
+            second = poller.poll_fub(now=self.now + 10)
+        self.assertEqual(first["results"], ["queued", "queued", "too_old", "no_phone", "blocked"])
+        self.assertEqual(second["results"], ["dupe", "dupe", "too_old", "dupe", "dupe"])
+        self.assertNotIn("people/3", calls)
+        state = poller.load_state()
+        lena = state["leads"]["+17135550111"]
+        self.assertEqual(
+            lena["whisper"],
+            "New website sign up from Lena, looked at 17644 Cedar Crest Dr, Conroe, $1,350 a month.")
+        self.assertNotIn("Prefers", lena["whisper"])
+        self.assertNotIn("Cole", lena["whisper"])
+        self.assertEqual(lena["calls"], 1)
+        self.assertEqual(lena["call_ids"], ["fub:31"])
+        self.assertEqual(
+            state["leads"]["+12815550112"]["whisper"],
+            "New website sign up from Nate.")
+        self.assertEqual(state["seen_fub_events"], ["31", "32", "34", "35"])
+        self.assertNotIn("+17135550113", state["leads"])
+        poller.SESSIONS["s"] = {"queue": ["+17135550111"], "call_sid": None, "started": self.now}
+        twiml = poller.voice_key("s", 0, "1")
+        self.assertIn("<Number>+17135550111</Number>", twiml)

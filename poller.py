@@ -4,7 +4,7 @@ GSR Retell webhook receiver + Callingly-style callback bridge.
 
 1. Retell POSTs call events to /. We re-fetch the call from the Retell API
    (so a forged webhook can't inject anything), filter spam, SMS Anthony.
-2. Real leads, plus website showing requests, go in one callback queue. Twilio
+2. Real leads, plus website showing requests and sign-ups, go in one callback queue. Twilio
    rings Anthony's cell, reads each waiting lead, and he presses:
      1 = call them now (dials the lead from the line they called)
      2 = already handled
@@ -47,7 +47,7 @@ FUB_POLL_SECS = 180
 FUB_FIRST_WINDOW = 30 * 60
 FUB_PAGE_LIMIT = 100
 FUB_MAX_PAGES = 5
-FUB_TYPES = {"schedule showing request", "property inquiry"}
+FUB_TYPES = {"schedule showing request", "property inquiry", "registration"}
 
 VENDOR_KEYWORDS = [
     "merchant service", "advertising opportunity", "marketing team",
@@ -363,9 +363,13 @@ def contact_preference(*parts):
     return {"call": "phone", "sms": "text"}.get(word, word)
 
 
+def _place(street, city):
+    return ", ".join(part.strip() for part in (street or "", city or "") if str(part or "").strip())
+
+
 def showing_whisper(first, street, city, price=None, prefers="", for_rent=False):
     who = (first or "").strip() or "someone"
-    where = ", ".join(part.strip() for part in (street or "", city or "") if str(part or "").strip())
+    where = _place(street, city)
     text = f"Website showing request from {who} for {where or 'a listing'}"
     spoken = spoken_price(price, for_rent)
     if spoken:
@@ -374,6 +378,18 @@ def showing_whisper(first, street, city, price=None, prefers="", for_rent=False)
     if prefers:
         text += f" Prefers {prefers}."
     return text
+
+
+def signup_whisper(first, street, city, price=None, for_rent=False):
+    who = (first or "").strip() or "someone"
+    where = _place(street, city)
+    if not where:
+        return f"New website sign up from {who}."
+    text = f"New website sign up from {who}, looked at {where}"
+    spoken = spoken_price(price, for_rent)
+    if spoken:
+        text += f", {spoken}"
+    return text + "."
 
 
 def _truthy(value):
@@ -492,7 +508,8 @@ def ingest_fub_event(event, not_before):
         state = load_state()
         if eid in (state.get("seen_fub_events") or []):
             return "dupe"
-    if (event.get("type") or "").strip().lower() not in FUB_TYPES:
+    etype = (event.get("type") or "").strip().lower()
+    if etype not in FUB_TYPES:
         return "ignore"
     created = parse_fub_time(event.get("created"))
     if created is not None and created < not_before:
@@ -530,10 +547,15 @@ def ingest_fub_event(event, not_before):
     price = prop.get("price")
     if price in (None, ""):
         price = event.get("price")
-    whisper = showing_whisper(
-        first, prop.get("street") or "", prop.get("city") or "", price,
-        contact_preference(event.get("message"), event.get("description")),
-        for_rent=_truthy(prop.get("forRent")))
+    street, city = prop.get("street") or "", prop.get("city") or ""
+    for_rent = _truthy(prop.get("forRent"))
+    if etype == "registration":
+        whisper = signup_whisper(first, street, city, price, for_rent)
+    else:
+        whisper = showing_whisper(
+            first, street, city, price,
+            contact_preference(event.get("message"), event.get("description")),
+            for_rent=for_rent)
     enqueue(phone, showing_line(), whisper, f"fub:{eid}")
     _mark_fub(eid)
     print(f"showing_queued fub={eid} {phone}", flush=True)

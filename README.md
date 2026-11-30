@@ -8,10 +8,11 @@ Render env vars: RETELL_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_F
 ANTHONY_CELL_PHONE, PUBLIC_URL, ADMIN_TOKEN, STATE_DIR (persistent disk mount, /data).
 
 Optional: FUB_API_KEY. When it is set, every 3 minutes the service polls
-Follow Up Boss (`GET /v1/events`, newest first) for "Schedule Showing Request"
-and "Property Inquiry" events and puts them in the same ring queue. The first
-poll only takes events from the last 30 minutes. Leave the variable unset and
-the poller stays off.
+Follow Up Boss (`GET /v1/events`, newest first) for "Schedule Showing Request",
+"Property Inquiry", and "Registration" events and puts them in the same ring queue.
+A registration is read as "New website sign up from <first name>", and includes
+the property they looked at when the event has one. The first poll only takes
+events from the last 30 minutes. Leave the variable unset and the poller stays off.
 
 Admin: GET /admin/queue and POST /admin/test {"number": "+1..."} with header X-Admin-Token.
 
