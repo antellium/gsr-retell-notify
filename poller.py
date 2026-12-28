@@ -10,8 +10,9 @@ GSR Retell webhook receiver + Callingly-style callback bridge.
      2 = already handled
      3 = block as spam
      4 = skip for now
-   Anything not handled rings again every 90 minutes, 8 AM to 9 PM Central,
-   for up to 72 hours.
+   Listing leads ring again every 90 minutes. New website buyer leads get
+   three rings 10 minutes apart, then the same 90-minute cadence. Ring hours
+   are 8 AM to 9 PM Central, for up to 72 hours.
 
 ENV required:
   RETELL_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER,
@@ -41,7 +42,15 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("America/Chicago")
 RING_HOURS = (8, 21)  # local time, protects 10PM bedtime
 RETRY_SECS = 90 * 60
+BURST_SECS = 10 * 60
+BURST_RINGS = 3
 MAX_AGE_SECS = 72 * 3600
+CATEGORY_WEBSITE = "website_buyer"
+CATEGORY_LISTING = "listing"
+CATEGORY_LABELS = {
+    CATEGORY_WEBSITE: "New Website Buyer Lead",
+    CATEGORY_LISTING: "Listing Lead",
+}
 SESSION_MAX_SECS = 30 * 60
 FUB_POLL_SECS = 180
 FUB_FIRST_WINDOW = 30 * 60
@@ -193,16 +202,261 @@ def wants_ring(call):
     return True, "ring"
 
 
-def build_whisper(call):
+def category_label(category):
+    return CATEGORY_LABELS.get(category) or CATEGORY_LABELS[CATEGORY_LISTING]
+
+
+def lead_category(lead):
+    category = (lead or {}).get("category")
+    if category in CATEGORY_LABELS:
+        return category
+    return CATEGORY_LISTING
+
+
+_LAND_RE = re.compile(
+    r"\b(land|lot|lots|acreage|acres?|vacant(?:\s+land)?|unimproved)\b", re.I)
+_COMMERCIAL_RE = re.compile(
+    r"\b(commercial|retail|office|industrial|warehouse|mixed[\s-]?use)\b", re.I)
+_HOME_RE = re.compile(
+    r"\b(home|house|residential|single[\s-]?family|condo(?:minium)?|"
+    r"townhome|townhouse|apartment|duplex|sfr|bungalow|residence)\b", re.I)
+_ADDR_RE = re.compile(
+    r"\b(\d{1,6}\s+[A-Za-z0-9.'\-]+(?:\s+[A-Za-z0-9.'\-]+){0,5}\s+"
+    r"(?:Street|St|Drive|Dr|Road|Rd|Avenue|Ave|Lane|Ln|Boulevard|Blvd|"
+    r"Court|Ct|Way|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Trail|Trl|Place|Pl)\.?)\b",
+    re.I)
+_PRICE_RE = re.compile(
+    r"\$\s?\d{1,3}(?:,\d{3})+(?:\.\d{2})?(?:\s*(?:/\s*mo|a month|per month))?"
+    r"|\$\s?\d+(?:\.\d{2})?(?:\s*(?:/\s*mo|a month|per month))?",
+    re.I)
+_CITY_RE = re.compile(
+    r"\b(?:in|at)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"
+    r"|\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?),\s*(?:TX|Texas)\b")
+_WEBSITE_CALL_HINTS = (
+    "signed up on the website", "sign up on the website", "website registration",
+    "registered on the website", "new website lead", "website buyer",
+    "from the website", "sierra interactive",
+)
+
+
+def normalize_property_type(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if _LAND_RE.search(text) and not _HOME_RE.search(text):
+        return "Land"
+    if _COMMERCIAL_RE.search(text):
+        return "Commercial"
+    if _HOME_RE.search(text):
+        return "Home"
+    if 2 <= len(text) <= 40 and re.search(r"[A-Za-z]", text):
+        return text[:1].upper() + text[1:]
+    return ""
+
+
+def empty_property():
+    return {"property_type": "", "street": "", "city": "", "price": None, "for_rent": False}
+
+
+def property_from_mapping(data):
+    prop = empty_property()
+    if not isinstance(data, dict):
+        return prop
+    nested = data.get("property")
+    if isinstance(nested, list):
+        nested = nested[0] if nested else {}
+    sources = [data]
+    if isinstance(nested, dict):
+        sources.insert(0, nested)
+    for src in sources:
+        if not prop["street"]:
+            prop["street"] = str(
+                src.get("street") or src.get("address") or src.get("streetAddress") or ""
+            ).strip()
+        if not prop["city"]:
+            prop["city"] = str(src.get("city") or "").strip()
+        if prop["price"] in (None, ""):
+            price = src.get("price")
+            if price not in (None, ""):
+                prop["price"] = price
+        if not prop["property_type"]:
+            raw_type = src.get("property_type") or src.get("propertyType") or ""
+            if not raw_type:
+                maybe = str(src.get("type") or "").strip()
+                known = normalize_property_type(maybe)
+                listingish = bool(src.get("street") or src.get("mlsNumber") or src.get("price") not in (None, ""))
+                if known in {"Home", "Land", "Commercial"} or (maybe and listingish):
+                    raw_type = maybe
+            prop["property_type"] = normalize_property_type(raw_type)
+        if not prop["for_rent"]:
+            prop["for_rent"] = _truthy(src.get("forRent") or src.get("for_rent"))
+    search = data.get("propertySearch") or data.get("property_search") or {}
+    if isinstance(search, dict):
+        if not prop["property_type"]:
+            prop["property_type"] = normalize_property_type(search.get("type") or "")
+        if not prop["city"]:
+            prop["city"] = str(search.get("city") or search.get("neighborhood") or "").strip()
+        if prop["price"] in (None, "") and search.get("maxPrice") not in (None, ""):
+            prop["price"] = search.get("maxPrice")
+    return prop
+
+
+def parse_property_from_text(*parts):
+    text = " ".join(str(p) for p in parts if p)
+    prop = empty_property()
+    if not text.strip():
+        return prop
+    if re.search(r"\b(vacant land|acreage|acres of land|land listing|building lot|lot for sale|lots? of land)\b", text, re.I):
+        prop["property_type"] = "Land"
+    elif re.search(r"\b(commercial(?:\s+property)?|retail space|office building|warehouse)\b", text, re.I):
+        prop["property_type"] = "Commercial"
+    elif re.search(r"\b(home|house|condo|townhome|townhouse|single[\s-]?family)\b", text, re.I):
+        prop["property_type"] = "Home"
+    addr = _ADDR_RE.search(text)
+    if addr:
+        prop["street"] = addr.group(1).rstrip(".")
+    city = _CITY_RE.search(text)
+    if city:
+        prop["city"] = (city.group(1) or city.group(2) or "").strip()
+    price = _PRICE_RE.search(text)
+    if price:
+        prop["price"] = price.group(0)
+        prop["for_rent"] = bool(re.search(r"/\s*mo\b|per month|a month|/month", price.group(0), re.I))
+    elif re.search(r"\bfor rent\b|\brental\b|/\s*mo\b", text, re.I):
+        prop["for_rent"] = True
+    return prop
+
+
+def merge_property(*props):
+    merged = empty_property()
+    for prop in props:
+        if not isinstance(prop, dict):
+            continue
+        for key in ("property_type", "street", "city"):
+            if not merged[key] and prop.get(key):
+                merged[key] = prop[key]
+        if merged["price"] in (None, "") and prop.get("price") not in (None, ""):
+            merged["price"] = prop.get("price")
+        if prop.get("for_rent"):
+            merged["for_rent"] = True
+    if merged["property_type"]:
+        merged["property_type"] = normalize_property_type(merged["property_type"]) or merged["property_type"]
+    return merged
+
+
+def extract_call_property(call):
+    analysis = call.get("call_analysis") or {}
+    blobs = [
+        analysis.get("custom_analysis_data"),
+        call.get("collected_dynamic_variables"),
+        call.get("retell_llm_dynamic_variables"),
+        call.get("metadata"),
+        call.get("property"),
+    ]
+    structured = empty_property()
+    for blob in blobs:
+        structured = merge_property(structured, property_from_mapping(blob if isinstance(blob, dict) else {}))
+    parsed = parse_property_from_text(
+        analysis.get("call_summary"), call.get("transcript"))
+    return merge_property(structured, parsed)
+
+
+def spoken_property(prop, for_rent=False):
+    prop = prop or {}
+    bits = []
+    ptype = (prop.get("property_type") or "").strip()
+    where = _place(prop.get("street"), prop.get("city"))
+    monthly = bool(for_rent) or bool(prop.get("for_rent"))
+    spoken = spoken_price(prop.get("price"), monthly)
+    if ptype and where:
+        bits.append(f"{ptype} at {where}")
+    elif ptype:
+        bits.append(ptype)
+    elif where:
+        bits.append(where)
+    if spoken:
+        bits.append(spoken)
+    return ", ".join(bits)
+
+
+def sms_property(prop, for_rent=False):
+    prop = prop or {}
+    parts = []
+    ptype = (prop.get("property_type") or "").strip()
+    where = _place(prop.get("street"), prop.get("city"))
+    monthly = bool(for_rent) or bool(prop.get("for_rent"))
+    spoken = spoken_price(prop.get("price"), monthly)
+    if ptype:
+        parts.append(ptype)
+    if where:
+        parts.append(where)
+    if spoken:
+        parts.append(spoken)
+    return " · ".join(parts)
+
+
+def classify_website_lead(source="", event_type=""):
+    return CATEGORY_WEBSITE
+
+
+def classify_retell_call(call):
+    analysis = call.get("call_analysis") or {}
+    blobs = [
+        analysis.get("custom_analysis_data") or {},
+        call.get("collected_dynamic_variables") or {},
+        call.get("metadata") or {},
+    ]
+    for blob in blobs:
+        if not isinstance(blob, dict):
+            continue
+        raw = str(
+            blob.get("lead_category") or blob.get("lead_type") or blob.get("category") or ""
+        ).strip().lower()
+        if raw in {"website", "website_buyer", "new website buyer lead", "buyer", "registration"}:
+            return CATEGORY_WEBSITE
+        if raw in {"listing", "listing_lead", "listing lead"}:
+            return CATEGORY_LISTING
+    text = " ".join([
+        analysis.get("call_summary") or "",
+        call.get("transcript") or "",
+    ]).lower()
+    if any(hint in text for hint in _WEBSITE_CALL_HINTS):
+        return CATEGORY_WEBSITE
+    return CATEGORY_LISTING
+
+
+def build_whisper(call, category=None, prop=None):
+    category = category or classify_retell_call(call)
+    prop = prop if prop is not None else extract_call_property(call)
     summary = ((call.get("call_analysis") or {}).get("call_summary") or "").strip()
     first = summary.split(". ")[0].rstrip(".")
     first = first.replace("Golden Spiral Realty", "us").replace("The agent", "the receptionist")
-    return (first[:220] + ".") if first else "A caller left a message."
+    detail = spoken_property(prop)
+    text = category_label(category) + "."
+    if detail:
+        text += f" {detail}."
+    if first:
+        text += " " + (first[:220] + ".")
+    elif not detail:
+        text += " A caller left a message."
+    return text.strip()
 
 
 def in_ring_hours(ts=None):
     hour = datetime.fromtimestamp(ts or time.time(), TZ).hour
     return RING_HOURS[0] <= hour < RING_HOURS[1]
+
+
+def retry_secs_for(lead):
+    if lead_category(lead) == CATEGORY_WEBSITE and int((lead or {}).get("burst_rings") or 0) < BURST_RINGS:
+        return BURST_SECS
+    return RETRY_SECS
+
+
+def spoken_retry_wait(lead):
+    if retry_secs_for(lead) == BURST_SECS:
+        return "10 minutes"
+    return "90 minutes"
 
 
 # ---------- outbound APIs ----------
@@ -248,7 +502,7 @@ def retell_get_call(call_id):
         return json.loads(r.read())
 
 
-def format_sms(call):
+def format_sms(call, category=None, prop=None):
     frm = call.get("from_number", "Anonymous")
     to = call.get("to_number", "")
     dur = 0
@@ -257,13 +511,40 @@ def format_sms(call):
     analysis = call.get("call_analysis") or {}
     summary = (analysis.get("call_summary") or "").strip()
     sentiment = analysis.get("user_sentiment", "")
+    category = category or classify_retell_call(call)
+    prop = prop if prop is not None else extract_call_property(call)
     line_to = {"4653": "844", "7800": "LSA"}.get(to[-4:], "832")
+    lines = [category_label(category)]
+    details = sms_property(prop)
+    if details:
+        lines.append(details)
     head = f"Call {line_to} from {frm} ({dur}s)"
     if sentiment and sentiment not in ("Unknown", "Neutral"):
         head += f" {sentiment}"
+    lines.append(head)
     if summary:
-        head += f"\n{summary[:340]}"
-    return head[:1500]
+        lines.append(summary[:340])
+    return "\n".join(lines)[:1500]
+
+
+def format_website_sms(whisper, category=CATEGORY_WEBSITE, prop=None, name="", phone=""):
+    lines = [category_label(category)]
+    details = sms_property(prop)
+    if details:
+        lines.append(details)
+    who = " · ".join(part for part in ((name or "").strip(), (phone or "").strip()) if part)
+    if who:
+        lines.append(who)
+    if whisper:
+        lines.append(whisper)
+    return "\n".join(lines)[:1500]
+
+
+def notify_sms(body, tag="lead"):
+    try:
+        print(f"sms {tag} http={send_sms(body)}", flush=True)
+    except Exception as e:
+        print(f"sms_err {tag} {e}", file=sys.stderr, flush=True)
 
 
 # ---------- call intake ----------
@@ -281,22 +562,24 @@ def process_call(call):
     if not real:
         return f"skip {reason}"
 
-    try:
-        print(f"sms cid={cid} http={send_sms(format_sms(call))}", flush=True)
-    except Exception as e:
-        print(f"sms_err cid={cid} {e}", file=sys.stderr, flush=True)
+    category = classify_retell_call(call)
+    prop = extract_call_property(call)
+    notify_sms(format_sms(call, category, prop), f"cid={cid}")
 
     ring, why = wants_ring(call)
     if not ring:
         return f"sms_only {why}"
-    enqueue(call["from_number"], call.get("to_number"), build_whisper(call), cid)
+    enqueue(call["from_number"], call.get("to_number"), build_whisper(call, category, prop), cid,
+            category=category, prop=prop)
     return "queued"
 
 
-def enqueue(number, line, whisper, call_id):
+def enqueue(number, line, whisper, call_id, category=CATEGORY_LISTING, prop=None):
     if not dialable(number):
         raise ValueError(f"refusing to queue non-dialable number {number}")
     now = int(time.time())
+    category = category if category in CATEGORY_LABELS else CATEGORY_LISTING
+    prop = merge_property(prop or {})
     with LOCK:
         state = load_state()
         lead = state["leads"].get(number)
@@ -305,11 +588,19 @@ def enqueue(number, line, whisper, call_id):
             lead["whisper"] = whisper
             lead["last_call_ts"] = time.time()
             lead["call_ids"].append(call_id)
+            if category == CATEGORY_WEBSITE:
+                lead["category"] = CATEGORY_WEBSITE
+                lead["burst_rings"] = 0
+            elif "category" not in lead:
+                lead["category"] = category
+            if any(prop.get(k) for k in ("property_type", "street", "city", "price")):
+                lead["property"] = merge_property(lead.get("property"), prop)
         else:
             lead = state["leads"][number] = {
                 "number": number, "line": line or os.environ.get("TWILIO_FROM_NUMBER", "+18328003644"),
                 "whisper": whisper, "calls": 1, "first_call_ts": now, "last_call_ts": time.time(),
-                "rings": 0, "call_ids": [call_id], "status": "pending",
+                "rings": 0, "burst_rings": 0, "call_ids": [call_id], "status": "pending",
+                "category": category, "property": prop,
             }
         lead["next_ring_ts"] = now  # fresh call: ring right away (within hours)
         save_state(state)
@@ -367,29 +658,43 @@ def _place(street, city):
     return ", ".join(part.strip() for part in (street or "", city or "") if str(part or "").strip())
 
 
-def showing_whisper(first, street, city, price=None, prefers="", for_rent=False):
+def showing_whisper(first, street, city, price=None, prefers="", for_rent=False,
+                    property_type="", category=CATEGORY_WEBSITE):
     who = (first or "").strip() or "someone"
-    where = _place(street, city)
-    text = f"Website showing request from {who} for {where or 'a listing'}"
-    spoken = spoken_price(price, for_rent)
-    if spoken:
-        text += f", {spoken}"
+    prop = merge_property({
+        "property_type": property_type, "street": street, "city": city,
+        "price": price, "for_rent": for_rent,
+    })
+    detail = spoken_property(prop, for_rent)
+    text = category_label(category) + "."
+    if detail:
+        text += f" {detail}."
+    text += f" Website showing request from {who}"
+    if not detail:
+        where = _place(street, city)
+        text += f" for {where or 'a listing'}"
+        spoken = spoken_price(price, for_rent)
+        if spoken:
+            text += f", {spoken}"
     text += "."
     if prefers:
         text += f" Prefers {prefers}."
     return text
 
 
-def signup_whisper(first, street, city, price=None, for_rent=False):
+def signup_whisper(first, street, city, price=None, for_rent=False,
+                   property_type="", category=CATEGORY_WEBSITE):
     who = (first or "").strip() or "someone"
-    where = _place(street, city)
-    if not where:
-        return f"New website sign up from {who}."
-    text = f"New website sign up from {who}, looked at {where}"
-    spoken = spoken_price(price, for_rent)
-    if spoken:
-        text += f", {spoken}"
-    return text + "."
+    prop = merge_property({
+        "property_type": property_type, "street": street, "city": city,
+        "price": price, "for_rent": for_rent,
+    })
+    detail = spoken_property(prop, for_rent)
+    text = category_label(category) + "."
+    if detail:
+        text += f" {detail}."
+    text += f" New website sign up from {who}."
+    return text
 
 
 def _truthy(value):
@@ -430,10 +735,22 @@ def intake_showing(body):
     name = (body.get("name") or "").strip()
     first = name.split()[0] if name else ""
     price = body.get("price")
+    prop = merge_property(property_from_mapping(body), {
+        "street": body.get("address") or "",
+        "city": body.get("city") or "",
+        "price": price,
+        "property_type": body.get("property_type") or body.get("type") or "",
+        "for_rent": _truthy(body.get("forRent") or body.get("for_rent")),
+    })
+    category = classify_website_lead(body.get("source") or "", body.get("event_type") or "")
     whisper = showing_whisper(
-        first, body.get("address") or "", body.get("city") or "", price,
-        contact_preference(body.get("message")))
-    enqueue(number, showing_line(), whisper, f"showing:{int(time.time() * 1000)}")
+        first, prop.get("street") or body.get("address") or "", prop.get("city") or "",
+        prop.get("price"), contact_preference(body.get("message")),
+        for_rent=prop.get("for_rent"), property_type=prop.get("property_type"),
+        category=category)
+    enqueue(number, showing_line(), whisper, f"showing:{int(time.time() * 1000)}",
+            category=category, prop=prop)
+    notify_sms(format_website_sms(whisper, category, prop, name, number), f"showing {number}")
     print(f"showing_queued webhook {number} source={body.get('source') or ''}", flush=True)
     return {"status": "queued", "number": number, "whisper": whisper}
 
@@ -549,14 +866,25 @@ def ingest_fub_event(event, not_before):
         price = event.get("price")
     street, city = prop.get("street") or "", prop.get("city") or ""
     for_rent = _truthy(prop.get("forRent"))
+    extracted = merge_property(property_from_mapping(event), {
+        "street": street, "city": city, "price": price, "for_rent": for_rent,
+        "property_type": prop.get("type") or "",
+    })
+    category = classify_website_lead(event.get("source") or "", etype)
     if etype == "registration":
-        whisper = signup_whisper(first, street, city, price, for_rent)
+        whisper = signup_whisper(
+            first, extracted.get("street") or street, extracted.get("city") or city,
+            extracted.get("price"), extracted.get("for_rent"),
+            property_type=extracted.get("property_type"), category=category)
     else:
         whisper = showing_whisper(
-            first, street, city, price,
+            first, extracted.get("street") or street, extracted.get("city") or city,
+            extracted.get("price"),
             contact_preference(event.get("message"), event.get("description")),
-            for_rent=for_rent)
-    enqueue(phone, showing_line(), whisper, f"fub:{eid}")
+            for_rent=extracted.get("for_rent"),
+            property_type=extracted.get("property_type"), category=category)
+    enqueue(phone, showing_line(), whisper, f"fub:{eid}", category=category, prop=extracted)
+    notify_sms(format_website_sms(whisper, category, extracted, first, phone), f"fub={eid}")
     _mark_fub(eid)
     print(f"showing_queued fub={eid} {phone}", flush=True)
     return "queued"
@@ -608,13 +936,18 @@ def tick(now=None):
         save_state(state)
         if SESSIONS or not in_ring_hours(now):
             return None
-        if not any(l["next_ring_ts"] <= now for l in state["leads"].values()):
+        due = [l for l in state["leads"].values() if l["next_ring_ts"] <= now]
+        if not due:
             return None
-        # Anthony is picking up anyway, so walk him through everything waiting. Newest first.
-        queue = [l["number"] for l in sorted(state["leads"].values(), key=lambda l: -l["last_call_ts"])]
+        # Ring only leads that are due, so a website burst cannot pull a listing
+        # lead onto the 10-minute cadence. Newest first.
+        queue = [l["number"] for l in sorted(due, key=lambda l: -l["last_call_ts"])]
         for num in queue:
-            state["leads"][num]["next_ring_ts"] = int(now + RETRY_SECS)
-            state["leads"][num]["rings"] += 1
+            lead = state["leads"][num]
+            lead["rings"] = int(lead.get("rings") or 0) + 1
+            if lead_category(lead) == CATEGORY_WEBSITE:
+                lead["burst_rings"] = int(lead.get("burst_rings") or 0) + 1
+            lead["next_ring_ts"] = int(now + retry_secs_for(lead))
         save_state(state)
         s_id = secrets.token_hex(8)
         SESSIONS[s_id] = {"queue": queue, "call_sid": None, "started": now}
@@ -686,7 +1019,7 @@ def voice_lead(s_id, i, retry):
     prompt = (f"{lead['whisper']} {times} {ago(lead['first_call_ts'])}. "
               "Press 1 to call them now. 2 if you already handled it. 3 to block as spam. 4 to skip for now.")
     if retry >= 2:
-        return twiml(say("No problem. I'll call you again in 90 minutes."), "<Hangup/>")
+        return twiml(say(f"No problem. I'll call you again in {spoken_retry_wait(lead)}."), "<Hangup/>")
     return twiml(
         f'<Gather numDigits="1" timeout="6" action="{url("/voice/key", s=s_id, i=i)}">{say(prompt)}</Gather>',
         f'<Redirect>{url("/voice/lead", s=s_id, i=i, r=retry + 1)}</Redirect>')
@@ -725,13 +1058,15 @@ def voice_dialed(s_id, i, dial_status):
     with LOCK:
         sess = SESSIONS.get(s_id)
         number = sess["queue"][i] if sess and i < len(sess["queue"]) else None
+        state = load_state()
+        lead = state["leads"].get(number) if number else None
         if number and dial_status == "completed":
-            state = load_state()
             close_lead(state, number, "connected")
             save_state(state)
             msg = "Next one."
         else:
-            msg = "They didn't pick up. I'll remind you again in 90 minutes."
+            wait = spoken_retry_wait(lead) if lead else "90 minutes"
+            msg = f"They didn't pick up. I'll remind you again in {wait}."
     return twiml(say(msg), f'<Redirect>{url("/voice/lead", s=s_id, i=i + 1, r=0)}</Redirect>')
 
 
@@ -791,7 +1126,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
             if not dialable(body.get("number")):
                 return self._send(400, {"error": "not a dialable US number"})
-            enqueue(body["number"], body.get("line"), body.get("whisper", "This is a test callback."), "test")
+            enqueue(body["number"], body.get("line"), body.get("whisper", "This is a test callback."), "test",
+                    category=body.get("category") or CATEGORY_LISTING)
             return self._send(200, {"queued": body["number"], "session": tick()})
 
         if parsed.path == "/intake/showing":
