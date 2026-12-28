@@ -51,11 +51,15 @@ class ShowingTests(unittest.TestCase):
         os.environ["FUB_API_KEY"] = "secret-key"
         os.environ["ADMIN_TOKEN"] = "admin-secret"
         os.environ["TWILIO_FROM_NUMBER"] = "+18328003644"
+        self.sms = []
+        self._send_sms = poller.send_sms
+        poller.send_sms = lambda body: self.sms.append(body) or 201
 
     def tearDown(self):
         poller.STATE_PATH = self._state_path
         poller.SEED_BLOCKLIST = self._blocklist
         poller.SESSIONS.clear()
+        poller.send_sms = self._send_sms
         os.environ.pop("FUB_API_KEY", None)
         os.environ.pop("ADMIN_TOKEN", None)
         self.tmp.cleanup()
@@ -159,16 +163,19 @@ class ShowingTests(unittest.TestCase):
         self.assertEqual(mona["status"], "pending")
         self.assertEqual(mona["calls"], 1)
         self.assertEqual(mona["call_ids"], ["fub:9001"])
+        self.assertEqual(mona["category"], poller.CATEGORY_WEBSITE)
         self.assertEqual(
             mona["whisper"],
-            "Website showing request from Mona for 17644 Cedar Crest Dr, Conroe, "
-            "$1,350 a month. Prefers phone.")
+            "New Website Buyer Lead. 17644 Cedar Crest Dr, Conroe, $1,350 a month. "
+            "Website showing request from Mona. Prefers phone.")
         self.assertNotIn("Windham", mona["whisper"])
         self.assertNotIn("19549825", mona["whisper"])
         sam = state["leads"]["+12815550101"]
         self.assertEqual(
             sam["whisper"],
-            "Website showing request from Sam for 10 Oak St, Spring, $350,000. Prefers text.")
+            "New Website Buyer Lead. 10 Oak St, Spring, $350,000. "
+            "Website showing request from Sam. Prefers text.")
+        self.assertTrue(any(body.startswith("New Website Buyer Lead") for body in self.sms))
         self.assertEqual(state["seen_fub_events"], ["9001", "9002"])
         # Press 1 dials the lead from the business line.
         poller.SESSIONS["s"] = {"queue": ["+19365550199"], "call_sid": None, "started": self.now}
@@ -214,7 +221,8 @@ class ShowingTests(unittest.TestCase):
         self.assertNotIn("people/9", calls)
         self.assertEqual(
             poller.load_state()["leads"]["+17135551212"]["whisper"],
-            "Website showing request from Ada for 2 New St, Conroe. Prefers email.")
+            "New Website Buyer Lead. 2 New St, Conroe. "
+            "Website showing request from Ada. Prefers email.")
         # A later poll still refuses the old event, so the backfill cannot flood.
         with mock.patch("poller.fub_get", fake_route):
             again = poller.poll_fub(now=self.now + 3600)
@@ -306,8 +314,8 @@ class ShowingTests(unittest.TestCase):
         self.assertEqual(sent["json"]["queued"], "+18328003644")
         self.assertEqual(
             sent["json"]["whisper"],
-            "Website showing request from Test for 17644 Cedar Crest Dr, Conroe, "
-            "$1,350 a month. Prefers phone.")
+            "New Website Buyer Lead. 17644 Cedar Crest Dr, Conroe, $1,350 a month. "
+            "Website showing request from Test. Prefers phone.")
         lead = poller.load_state()["leads"]["+18328003644"]
         self.assertEqual(lead["line"], "+18328003644")
         self.assertEqual(lead["status"], "pending")
@@ -417,14 +425,15 @@ class ShowingTests(unittest.TestCase):
         lena = state["leads"]["+17135550111"]
         self.assertEqual(
             lena["whisper"],
-            "New website sign up from Lena, looked at 17644 Cedar Crest Dr, Conroe, $1,350 a month.")
+            "New Website Buyer Lead. 17644 Cedar Crest Dr, Conroe, $1,350 a month. "
+            "New website sign up from Lena.")
         self.assertNotIn("Prefers", lena["whisper"])
         self.assertNotIn("Cole", lena["whisper"])
         self.assertEqual(lena["calls"], 1)
         self.assertEqual(lena["call_ids"], ["fub:31"])
         self.assertEqual(
             state["leads"]["+12815550112"]["whisper"],
-            "New website sign up from Nate.")
+            "New Website Buyer Lead. New website sign up from Nate.")
         self.assertEqual(state["seen_fub_events"], ["31", "32", "34", "35"])
         self.assertNotIn("+17135550113", state["leads"])
         poller.SESSIONS["s"] = {"queue": ["+17135550111"], "call_sid": None, "started": self.now}
